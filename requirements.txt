@@ -8,3 +8,4 @@ pyyaml>=6.0
 librosa>=0.10.0
 pesq>=0.0.4
 huggingface_hub>=0.20.0
+rotary-embedding-torch==0.6.1

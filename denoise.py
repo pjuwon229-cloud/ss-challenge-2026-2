@@ -22,14 +22,21 @@ MPSENET_DIR = ROOT / "data" / "ext" / "MP-SENet"
 if str(MPSENET_DIR) not in sys.path:
     sys.path.insert(0, str(MPSENET_DIR))
 
+TFLOCO_DIR = ROOT / "data" / "ext" / "tf-locoformer"
+if str(TFLOCO_DIR) not in sys.path:
+    sys.path.insert(0, str(TFLOCO_DIR))
+
 from clearvoice.utils.decode import power_compress, stft, istft
 from src.enhance import load_model as load_moss_model
 from dataset import mag_pha_stft, mag_pha_istft
 from env import AttrDict
 from models.model import MPNet
-
+from standalone.tflocoformer_separator import TFLocoformerSeparator
 
 TARGET_SR = 16000
+TFLOCO_N_FFT = 256
+TFLOCO_HOP = 128
+TFLOCO_NORM_VAR = True
 
 
 def to_mono_16k(wav: np.ndarray, sr: int) -> np.ndarray:
@@ -64,7 +71,7 @@ def run_mossformer_batch(wavs_16k: list, moss_ckpt: Path, device: str) -> list:
     win_inc = int(stft_args.win_inc)
     outs = []
     with torch.no_grad():
-        for w in tqdm(wavs_16k, desc="[1/2] MossFormerGAN"):
+        for w in tqdm(wavs_16k, desc="[1/3] MossFormerGAN"):
             x = torch.from_numpy(w).float().unsqueeze(0).to(device)
             input_len = x.size(-1)
             nframe = int(np.ceil(input_len / win_inc))
@@ -109,7 +116,7 @@ def run_mpsenet_batch(wavs_16k: list, mp_ckpt: Path, mp_cfg: Path, device: str) 
 
     outs = []
     with torch.no_grad():
-        for w in tqdm(wavs_16k, desc="[2/2] MP-SENet"):
+        for w in tqdm(wavs_16k, desc="[2/3] MP-SENet"):
             orig_len = len(w)
             x = torch.FloatTensor(w).to(device)
             norm_factor = torch.sqrt(
@@ -133,18 +140,95 @@ def run_mpsenet_batch(wavs_16k: list, mp_ckpt: Path, mp_cfg: Path, device: str) 
     return outs
 
 
+def run_tflocoformer_batch(wavs_16k: list, tf_ckpt: Path, device: str) -> list:
+    model = TFLocoformerSeparator(
+        num_spk=1,
+        n_layers=6,
+        emb_dim=128,
+        norm_type="rmsgroupnorm",
+        num_groups=4,
+        tf_order="ft",
+        n_heads=4,
+        flash_attention=False,
+        attention_dim=128,
+        pos_enc="rope",
+        ffn_type=["swiglu_conv1d", "swiglu_conv1d"],
+        ffn_hidden_dim=[384, 384],
+        conv1d_kernel=4,
+        conv1d_shift=1,
+        dropout=0.0,
+        eps=1e-5,
+    )
+    ckpt = torch.load(tf_ckpt, map_location="cpu")
+    if any(k.startswith("separator.") for k in ckpt.keys()):
+        sd = {k[len("separator."):]: v for k, v in ckpt.items() if k.startswith("separator.")}
+    else:
+        sd = ckpt
+    model.load_state_dict(sd, strict=True)
+    model.to(device).eval()
+
+    window = torch.hann_window(TFLOCO_N_FFT, device=device)
+    outs = []
+    with torch.inference_mode():
+        for w in tqdm(wavs_16k, desc="[3/3] TF-Locoformer"):
+            orig_len = len(w)
+            x = torch.from_numpy(w).float().unsqueeze(0).to(device)
+            scale = None
+            if TFLOCO_NORM_VAR:
+                scale = x.std(dim=-1, keepdim=True).clamp(min=1e-8)
+                x = x / scale
+
+            spec = torch.stft(
+                x,
+                n_fft=TFLOCO_N_FFT,
+                hop_length=TFLOCO_HOP,
+                win_length=TFLOCO_N_FFT,
+                window=window,
+                center=True,
+                return_complex=True,
+            )
+            out_spec = model(spec.transpose(1, 2))[:, 0].transpose(1, 2)
+            y = torch.istft(
+                out_spec,
+                n_fft=TFLOCO_N_FFT,
+                hop_length=TFLOCO_HOP,
+                win_length=TFLOCO_N_FFT,
+                window=window,
+                center=True,
+                length=orig_len,
+            )
+            if scale is not None:
+                y = y * scale
+
+            y_np = np.clip(y.squeeze(0).cpu().numpy().astype(np.float32), -1.0, 1.0)
+            outs.append(fit_exact_length(y_np, orig_len))
+
+    del model, window
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    return outs
+
+
+def resolve_dir(path_str: str) -> Path:
+    p = Path(path_str)
+    return p if p.is_absolute() else (ROOT / p)
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Speech Enhancement Ensemble Inference")
+    ap = argparse.ArgumentParser(description="3-Model Speech Enhancement Ensemble Inference")
     ap.add_argument("--input", default="input", help="Input directory containing noisy .wav files")
     ap.add_argument("--output", default="output", help="Output directory for enhanced .wav files")
     ap.add_argument("--moss-ckpt", default="weights/mossformer_vrn1.pt")
     ap.add_argument("--mp-ckpt", default="weights/mpsenet_g_best_dns")
     ap.add_argument("--mp-cfg", default="weights/mpsenet_config.json")
-    ap.add_argument("--alpha", type=float, default=0.35, help="Weight for MossFormerGAN (1-alpha for MP-SENet)")
+    ap.add_argument("--tf-ckpt", default="weights/tflocoformer_dns.pth")
+    ap.add_argument("--w-moss", type=float, default=0.175)
+    ap.add_argument("--w-mp", type=float, default=0.325)
+    ap.add_argument("--w-tf", type=float, default=0.500)
     args = ap.parse_args()
 
-    in_dir = ROOT / args.input
-    out_dir = ROOT / args.output
+    in_dir = resolve_dir(args.input)
+    out_dir = resolve_dir(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     wav_files = sorted(in_dir.glob("*.wav"))
@@ -152,7 +236,10 @@ def main():
         raise FileNotFoundError(f"No .wav files found in {in_dir}")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"[Info] device={device} | files={len(wav_files)} | alpha={args.alpha:.2f}")
+    print(
+        f"[Info] device={device} | files={len(wav_files)} | "
+        f"weights=(moss={args.w_moss:.3f}, mp={args.w_mp:.3f}, tf={args.w_tf:.3f})"
+    )
 
     wavs_16k = []
     meta = []
@@ -163,12 +250,22 @@ def main():
         wavs_16k.append(w16)
         meta.append((p.name, sr, orig_len))
 
-    moss_outs = run_mossformer_batch(wavs_16k, ROOT / args.moss_ckpt, device)
-    mp_outs = run_mpsenet_batch(wavs_16k, ROOT / args.mp_ckpt, ROOT / args.mp_cfg, device)
+    moss_outs = run_mossformer_batch(wavs_16k, resolve_dir(args.moss_ckpt), device)
+    mp_outs = run_mpsenet_batch(wavs_16k, resolve_dir(args.mp_ckpt), resolve_dir(args.mp_cfg), device)
+    tf_outs = run_tflocoformer_batch(wavs_16k, resolve_dir(args.tf_ckpt), device)
 
-    for (fname, orig_sr, orig_len), m_wav, p_wav in zip(meta, moss_outs, mp_outs):
-        L = min(len(m_wav), len(p_wav))
-        ens = args.alpha * m_wav[:L] + (1.0 - args.alpha) * p_wav[:L]
+    for (fname, orig_sr, orig_len), m_wav, p_wav, t_wav in zip(meta, moss_outs, mp_outs, tf_outs):
+        L = min(len(m_wav), len(p_wav), len(t_wav))
+        m_seg, p_seg, t_seg = m_wav[:L], p_wav[:L], t_wav[:L]
+
+        # Blind LS scale matching of TF-Locoformer to (0.35*Moss + 0.65*MP)
+        ref = (0.35 * m_seg + 0.65 * p_seg).astype(np.float64)
+        t64 = t_seg.astype(np.float64)
+        beta = float(np.dot(ref, t64) / (np.dot(t64, t64) + 1e-12))
+        beta = float(np.clip(beta, 0.5, 2.5))
+        t_cal = (t_seg * beta).astype(np.float32)
+
+        ens = args.w_moss * m_seg + args.w_mp * p_seg + args.w_tf * t_cal
 
         if orig_sr != TARGET_SR:
             g = math.gcd(TARGET_SR, orig_sr)
