@@ -3,12 +3,14 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 import torch
 from tqdm import tqdm
+import yaml
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -26,8 +28,8 @@ TFLOCO_DIR = ROOT / "data" / "ext" / "tf-locoformer"
 if str(TFLOCO_DIR) not in sys.path:
     sys.path.insert(0, str(TFLOCO_DIR))
 
+from clearvoice.models.mossformer_gan_se.generator import MossFormerGAN_SE_16K
 from clearvoice.utils.decode import power_compress, stft, istft
-from src.enhance import load_model as load_moss_model
 from dataset import mag_pha_stft, mag_pha_istft
 from env import AttrDict
 from models.model import MPNet
@@ -37,6 +39,13 @@ TARGET_SR = 16000
 TFLOCO_N_FFT = 256
 TFLOCO_HOP = 128
 TFLOCO_NORM_VAR = True
+
+
+def safe_torch_load(path: Path, map_location="cpu"):
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
 
 
 def to_mono_16k(wav: np.ndarray, sr: int) -> np.ndarray:
@@ -58,12 +67,20 @@ def fit_exact_length(wav: np.ndarray, target_len: int) -> np.ndarray:
 
 
 def run_mossformer_batch(wavs_16k: list, moss_ckpt: Path, device: str) -> list:
-    cv, _ = load_moss_model()
-    wrapper = cv.models[0]
-    model = wrapper.model
-    stft_args = wrapper.args
+    cfg_path = (
+        CV_PKG_PARENT
+        / "clearvoice"
+        / "config"
+        / "inference"
+        / "MossFormerGAN_SE_16K.yaml"
+    )
+    with open(cfg_path, encoding="utf-8") as f:
+        cfg_dict = yaml.safe_load(f)
+    cfg_dict["use_cuda"] = 1 if device == "cuda" else 0
+    stft_args = SimpleNamespace(**cfg_dict)
 
-    state = torch.load(moss_ckpt, map_location=device)
+    model = MossFormerGAN_SE_16K(stft_args).model
+    state = safe_torch_load(moss_ckpt, map_location=device)
     sd = state["model"] if isinstance(state, dict) and "model" in state else state
     model.load_state_dict(sd, strict=False)
     model.to(device).eval()
@@ -98,7 +115,7 @@ def run_mossformer_batch(wavs_16k: list, moss_ckpt: Path, device: str) -> list:
             est = (est / norm_factor)[:, :input_len].squeeze(0).cpu().numpy()
             outs.append(fit_exact_length(est.astype(np.float32), input_len))
 
-    del model, cv
+    del model
     if device == "cuda":
         torch.cuda.empty_cache()
     return outs
@@ -109,7 +126,7 @@ def run_mpsenet_batch(wavs_16k: list, mp_ckpt: Path, mp_cfg: Path, device: str) 
         h = AttrDict(json.load(f))
 
     model = MPNet(h).to(device)
-    ckpt = torch.load(mp_ckpt, map_location=device)
+    ckpt = safe_torch_load(mp_ckpt, map_location=device)
     sd = ckpt["generator"] if isinstance(ckpt, dict) and "generator" in ckpt else ckpt
     model.load_state_dict(sd, strict=False)
     model.eval()
@@ -159,7 +176,7 @@ def run_tflocoformer_batch(wavs_16k: list, tf_ckpt: Path, device: str) -> list:
         dropout=0.0,
         eps=1e-5,
     )
-    ckpt = torch.load(tf_ckpt, map_location="cpu")
+    ckpt = safe_torch_load(tf_ckpt, map_location="cpu")
     if any(k.startswith("separator.") for k in ckpt.keys()):
         sd = {k[len("separator."):]: v for k, v in ckpt.items() if k.startswith("separator.")}
     else:
@@ -258,7 +275,6 @@ def main():
         L = min(len(m_wav), len(p_wav), len(t_wav))
         m_seg, p_seg, t_seg = m_wav[:L], p_wav[:L], t_wav[:L]
 
-        # Blind LS scale matching of TF-Locoformer to (0.35*Moss + 0.65*MP)
         ref = (0.35 * m_seg + 0.65 * p_seg).astype(np.float64)
         t64 = t_seg.astype(np.float64)
         beta = float(np.dot(ref, t64) / (np.dot(t64, t64) + 1e-12))
